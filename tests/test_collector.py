@@ -276,3 +276,93 @@ def test_collector_zip_format_and_tokujou_flag(tmp_path: Path) -> None:
         rows = list(csv.DictReader(fh))
     assert rows[0]["table_tier"] == "tokujou"
     assert rows[0]["is_tokujou"] == "1"
+
+
+def test_collector_prioritizes_daily_scc_progress_and_interrupt_flush(tmp_path: Path) -> None:
+    daily_id_1 = "2026121800gm-00a9-0000-00000001"
+    daily_id_2 = "2026121800gm-00a9-0000-00000002"
+    daily_id_3 = "2026121800gm-00a9-0000-00000003"
+    hourly_id = "2026122919gm-00a9-0000-00000004"
+
+    daily_scc = gzip.compress(
+        "\n".join(
+            f'00:0{i} | 20 | 四鳳南喰赤－ | <a href="http://tenhou.net/0/?log={lid}">牌譜</a>'
+            for i, lid in enumerate([daily_id_1, daily_id_2, daily_id_3], start=1)
+        ).encode("utf-8"),
+        mtime=0,
+    )
+    hourly_scc = gzip.compress(
+        f'19:05 | 20 | 四鳳南喰赤－ | <a href="http://tenhou.net/0/?log={hourly_id}">牌譜</a>'.encode("utf-8"),
+        mtime=0,
+    )
+    latest_js = f"list([{{file:'scc2026122919.html.gz',size:{len(hourly_scc)}}}]);"
+    old_js = f"list([{{file:'2026/scc20261218.html.gz',size:{len(daily_scc)}}}]);"
+    sample_gz = gzip_bytes(make_mjlog_xml(names=("A", "B", "C", "D")))
+
+    requested: list[str] = []
+
+    def transport(url: str, headers: dict[str, str], timeout: float) -> HttpResponse:
+        requested.append(url)
+        if url == INDEX_URL_LATEST:
+            return HttpResponse(200, latest_js.encode("utf-8"))
+        if url == INDEX_URL_OLD:
+            return HttpResponse(200, old_js.encode("utf-8"))
+        if url.endswith("2026/scc20261218.html.gz"):
+            return HttpResponse(200, daily_scc)
+        if url.endswith("scc2026122919.html.gz"):
+            return HttpResponse(200, hourly_scc)
+        if url.endswith(daily_id_3):
+            raise KeyboardInterrupt("user pressed stop")
+        if url.startswith(LOG_BASE_URL):
+            return HttpResponse(200, sample_gz)
+        return HttpResponse(404, b"not found")
+
+    logs: list[str] = []
+    clock = [100.0]
+
+    def tick_sleep(sec: float) -> None:
+        clock[0] += sec
+
+    client = PoliteHttpClient(
+        min_interval_sec=1.5,
+        transport_fn=transport,
+        sleep_fn=tick_sleep,
+        monotonic_fn=lambda: clock[0],
+        now_fn=lambda: clock[0],
+    )
+    collector = PaifuCollector(
+        tmp_path,
+        http_client=client,
+        archive_chunk_size=100,
+        archive_format="tar.gz",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: clock[0],
+    )
+    summary = collector.collect(
+        target_new_games=10,
+        max_total_games=100,
+        include_old_index=True,
+        progress_every=1,
+        progress_fn=logs.append,
+        catch_interrupt=True,
+    )
+
+    assert summary.stopped_by_user is True
+    assert summary.newly_collected == 2
+    assert summary.total_collected == 2
+    # Daily file fetched before hourly file (and hourly wasn't even needed before interrupt)
+    scc_reqs = [u for u in requested if "scc" in u]
+    assert scc_reqs[0].endswith("2026/scc20261218.html.gz")
+    assert all("scc2026122919" not in u for u in scc_reqs)
+    # In-memory staging never left loose files in staging/, and flushed cleanly to tar.gz
+    assert list((tmp_path / "staging").glob("*.mjlog")) == []
+    assert len(summary.archives_created) == 1
+    with tarfile.open(tmp_path / summary.archives_created[0], "r:gz") as tf:
+        assert set(tf.getnames()) == {f"{daily_id_1}.mjlog", f"{daily_id_2}.mjlog"}
+    # Progress messages emitted
+    assert any("[開始]" in m for m in logs)
+    assert any("[インデックス]" in m for m in logs)
+    assert any("[一覧取得] 2026/scc20261218.html.gz" in m for m in logs)
+    assert any("[進捗] 新規 1/10" in m for m in logs)
+    assert any("[アーカイブ保存]" in m for m in logs)
+

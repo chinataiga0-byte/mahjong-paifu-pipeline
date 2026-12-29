@@ -6,6 +6,7 @@ import csv
 import email.utils
 import gzip
 import html
+import io
 import json
 import os
 import re
@@ -20,6 +21,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import urllib3  # type: ignore[import-untyped]
+except ImportError:
+    urllib3 = None  # type: ignore[assignment]
 
 from .parser import MjlogRejectError, parse_go_type, parse_mjlog
 
@@ -53,6 +59,18 @@ _SCC_LOG_RE = re.compile(
     r"^\s*(?:(\d{2}:\d{2}).*?)?log=(\d{10}gm-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{8})",
     re.IGNORECASE,
 )
+_SCC_DIGITS_RE = re.compile(r"scc(\d+)")
+_KEEPALIVE_POOL: Any = None
+
+
+def _scc_sort_key(rel_file: str) -> tuple[int, str]:
+    """Sort daily sccYYYYMMDD.html.gz (~400 games/file) ahead of hourly sccYYYYMMDDHH.html.gz files."""
+    name = Path(rel_file).name
+    match = _SCC_DIGITS_RE.search(name)
+    if match:
+        digits = match.group(1)
+        return (1 if len(digits) == 8 else 0, digits)
+    return (0, name)
 
 
 class HttpFetchError(RuntimeError):
@@ -92,6 +110,7 @@ class CollectionSummary:
     archives_created: list[str] = field(default_factory=list)
     elapsed_sec: float = 0.0
     stopped_due_to_errors: bool = False
+    stopped_by_user: bool = False
     stop_reason: str = ""
     used_cached_index: bool = False
 
@@ -103,6 +122,24 @@ class CollectionSummary:
 
 
 def _default_transport(url: str, headers: dict[str, str], timeout_sec: float) -> HttpResponse:
+    global _KEEPALIVE_POOL
+    urlopen_is_stdlib = getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+    if urlopen_is_stdlib and urllib3 is not None:
+        if _KEEPALIVE_POOL is None:
+            _KEEPALIVE_POOL = urllib3.PoolManager(num_pools=2, maxsize=1, retries=False)
+        try:
+            resp = _KEEPALIVE_POOL.request(
+                "GET",
+                url,
+                headers=headers,
+                timeout=timeout_sec,
+                redirect=True,
+            )
+            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return HttpResponse(status=int(resp.status), body=bytes(resp.data), headers=resp_headers)
+        except urllib3.exceptions.HTTPError as exc:
+            raise urllib.error.URLError(str(exc)) from exc
+
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -397,7 +434,8 @@ class PaifuCollector:
         self._manifest_by_id: dict[str, dict[str, Any]] = {
             str(r["log_id"]): r for r in self.manifest_rows if r.get("log_id")
         }
-        self._staged_records: list[tuple[dict[str, Any], Path]] = []
+        self._staged_blobs: list[tuple[dict[str, Any], bytes]] = []
+        self._legacy_staging_paths: list[Path] = []
         self._recover_staging()
 
     def _default_state(self) -> dict[str, Any]:
@@ -430,19 +468,25 @@ class PaifuCollector:
         return loaded
 
     def _recover_staging(self) -> None:
+        """Recover any leftover disk-staged .mjlog files from an older interrupted run."""
         staged_meta: dict[str, dict[str, Any]] = dict(self.state.get("staged_meta", {}))
         existing_paths = sorted(self.staging_dir.glob("*.mjlog"))
-        recovered: list[tuple[dict[str, Any], Path]] = []
+        recovered_blobs: list[tuple[dict[str, Any], bytes]] = []
+        legacy_paths: list[Path] = []
         for path in existing_paths:
             log_id = path.stem
             if log_id in self._manifest_by_id:
                 path.unlink(missing_ok=True)
                 staged_meta.pop(log_id, None)
                 continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
             meta = staged_meta.get(log_id)
             if meta is None:
                 try:
-                    game = parse_mjlog(path, log_id=log_id, allow_tokujou=self.allow_tokujou)
+                    game = parse_mjlog(raw, log_id=log_id, allow_tokujou=self.allow_tokujou)
                 except MjlogRejectError:
                     path.unlink(missing_ok=True)
                     continue
@@ -456,12 +500,14 @@ class PaifuCollector:
                     "is_tokujou": "1" if game.rule.table_tier == "tokujou" else "0",
                 }
                 staged_meta[log_id] = meta
-            recovered.append((meta, path))
-        self._staged_records = recovered
+            recovered_blobs.append((meta, _ensure_gzip_bytes(raw)))
+            legacy_paths.append(path)
+        self._staged_blobs = recovered_blobs
+        self._legacy_staging_paths = legacy_paths
         self.state["staged_meta"] = staged_meta
 
     def _known_ids(self) -> set[str]:
-        staged_ids = {str(meta["log_id"]) for meta, _ in self._staged_records}
+        staged_ids = {str(meta["log_id"]) for meta, _ in self._staged_blobs}
         return (
             set(self._manifest_by_id.keys())
             | staged_ids
@@ -476,8 +522,8 @@ class PaifuCollector:
         _atomic_write_json(self.state_path, self.state)
 
     def flush_archive(self) -> str | None:
-        """Pack currently staged .mjlog files into a batch tar.gz or zip archive and persist state."""
-        if not self._staged_records:
+        """Pack currently staged .mjlog blobs directly into a batch tar.gz or zip archive and persist state."""
+        if not self._staged_blobs:
             self._persist()
             return None
 
@@ -489,17 +535,24 @@ class PaifuCollector:
 
         if self.archive_format == "tar.gz":
             with tarfile.open(tmp_archive, mode="w:gz") as tf:
-                for _, file_path in self._staged_records:
-                    tf.add(file_path, arcname=file_path.name)
+                for meta, gz_bytes in self._staged_blobs:
+                    member_name = f"{meta['log_id']}.mjlog"
+                    info = tarfile.TarInfo(name=member_name)
+                    info.size = len(gz_bytes)
+                    tf.addfile(info, io.BytesIO(gz_bytes))
         else:
             with zipfile.ZipFile(tmp_archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for _, file_path in self._staged_records:
-                    zf.write(file_path, arcname=file_path.name)
+                for meta, gz_bytes in self._staged_blobs:
+                    zf.writestr(f"{meta['log_id']}.mjlog", gz_bytes)
 
         os.replace(tmp_archive, archive_path)
 
-        staged_meta = self.state.get("staged_meta", {})
-        for meta, file_path in self._staged_records:
+        for legacy_path in self._legacy_staging_paths:
+            legacy_path.unlink(missing_ok=True)
+        self._legacy_staging_paths.clear()
+
+        for meta, _ in self._staged_blobs:
+            member_name = f"{meta['log_id']}.mjlog"
             row = {
                 "log_id": meta["log_id"],
                 "match_time": meta["match_time"],
@@ -508,17 +561,15 @@ class PaifuCollector:
                 "lobby": meta["lobby"],
                 "num_rounds": meta["num_rounds"],
                 "archive_file": f"archives/{archive_name}",
-                "member_name": file_path.name,
+                "member_name": member_name,
                 "split": "",
                 "is_tokujou": meta["is_tokujou"],
             }
             self.manifest_rows.append(row)
             self._manifest_by_id[row["log_id"]] = row
-            staged_meta.pop(row["log_id"], None)
-            file_path.unlink(missing_ok=True)
 
-        self._staged_records.clear()
-        self.state["staged_meta"] = staged_meta
+        self._staged_blobs.clear()
+        self.state["staged_meta"] = {}
         self.state["next_archive_index"] = archive_idx + 1
         self._persist()
         return f"archives/{archive_name}"
@@ -558,6 +609,8 @@ class PaifuCollector:
         match_time: str,
         raw_bytes: bytes,
         summary: CollectionSummary,
+        *,
+        progress_fn: Callable[[str], None] | None = None,
     ) -> bool:
         summary.attempted_parses += 1
         try:
@@ -572,12 +625,7 @@ class PaifuCollector:
             return False
 
         summary.valid_parses += 1
-        out_path = self.staging_dir / f"{log_id}.mjlog"
         gz_bytes = _ensure_gzip_bytes(raw_bytes)
-        tmp_path = out_path.with_suffix(".mjlog.tmp")
-        tmp_path.write_bytes(gz_bytes)
-        os.replace(tmp_path, out_path)
-
         meta = {
             "log_id": log_id,
             "match_time": match_time,
@@ -587,14 +635,15 @@ class PaifuCollector:
             "num_rounds": str(len(game.rounds)),
             "is_tokujou": "1" if game.rule.table_tier == "tokujou" else "0",
         }
-        self._staged_records.append((meta, out_path))
-        self.state.setdefault("staged_meta", {})[log_id] = meta
+        self._staged_blobs.append((meta, gz_bytes))
         summary.newly_collected += 1
 
-        if len(self._staged_records) >= self.archive_chunk_size:
+        if len(self._staged_blobs) >= self.archive_chunk_size:
             created = self.flush_archive()
             if created:
                 summary.archives_created.append(created)
+                if progress_fn is not None:
+                    progress_fn(f"[アーカイブ保存] {created}")
         return True
 
     def collect(
@@ -603,27 +652,42 @@ class PaifuCollector:
         target_new_games: int = 100,
         max_total_games: int = 50000,
         include_old_index: bool = True,
+        progress_every: int = 10,
+        progress_fn: Callable[[str], None] | None = None,
+        catch_interrupt: bool = False,
     ) -> CollectionSummary:
         """Collect up to target_new_games from Tenhou official scc* archives with resume."""
         start_mono = self._monotonic()
         summary = CollectionSummary()
 
-        already_total = len(self._manifest_by_id) + len(self._staged_records)
+        already_total = len(self._manifest_by_id) + len(self._staged_blobs)
         remaining_quota = max(0, min(target_new_games, max_total_games - already_total))
+        if progress_fn is not None:
+            progress_fn(f"[開始] 既存収集済み: {already_total}半荘 / 今回追加上限: {remaining_quota}半荘")
+
         if remaining_quota == 0:
-            summary.total_collected = len(self._manifest_by_id) + len(self._staged_records)
+            if self._staged_blobs:
+                created = self.flush_archive()
+                if created:
+                    summary.archives_created.append(created)
+                    if progress_fn is not None:
+                        progress_fn(f"[アーカイブ保存] {created}")
+            summary.total_collected = len(self._manifest_by_id)
             summary.elapsed_sec = max(0.0, self._monotonic() - start_mono)
             return summary
 
         known = self._known_ids()
         fetched_scc = self.state.setdefault("fetched_scc_files", {})
+        last_reported = 0
 
         try:
             file_index, used_cache = self._fetch_file_index(include_old=include_old_index)
             summary.used_cached_index = used_cache
+            if progress_fn is not None:
+                progress_fn(f"[インデックス] sccファイル {len(file_index)}件 (20分キャッシュ利用: {used_cache})")
 
-            # Process newest scc files first to sample recent games cleanly.
-            ordered_files = sorted(file_index.items(), key=lambda kv: Path(kv[0]).name, reverse=True)
+            # Process daily sccYYYYMMDD files (~400 games/file) ahead of tiny hourly files.
+            ordered_files = sorted(file_index.items(), key=lambda kv: _scc_sort_key(kv[0]), reverse=True)
             for rel_file, remote_size in ordered_files:
                 if summary.newly_collected >= remaining_quota:
                     break
@@ -648,6 +712,9 @@ class PaifuCollector:
                 except ValueError:
                     continue
 
+                if progress_fn is not None:
+                    progress_fn(f"[一覧取得] {rel_file} → 対象候補 {len(candidates)}半荘")
+
                 all_candidates_processed = True
                 for log_id, match_time in candidates:
                     if summary.newly_collected >= remaining_quota:
@@ -667,8 +734,35 @@ class PaifuCollector:
                             summary.permanent_http_failures += 1
                         continue
 
-                    self._stage_valid_game(log_id, match_time, log_resp.body, summary)
+                    self._stage_valid_game(
+                        log_id,
+                        match_time,
+                        log_resp.body,
+                        summary,
+                        progress_fn=progress_fn,
+                    )
                     known.add(log_id)
+
+                    if progress_fn is not None and progress_every > 0:
+                        should_report = (
+                            summary.newly_collected > last_reported
+                            and (
+                                summary.newly_collected % progress_every == 0
+                                or summary.newly_collected >= remaining_quota
+                            )
+                        )
+                        if should_report:
+                            elapsed = max(0.001, self._monotonic() - start_mono)
+                            rate = summary.newly_collected / elapsed
+                            rem_games = max(0, remaining_quota - summary.newly_collected)
+                            rem_min = (rem_games / rate) / 60.0 if rate > 0 else 0.0
+                            progress_fn(
+                                f"[進捗] 新規 {summary.newly_collected}/{remaining_quota} 半荘 "
+                                f"(累計 {already_total + summary.newly_collected}半荘 | "
+                                f"パース成功 {summary.valid_parses}/{summary.attempted_parses} | "
+                                f"経過 {elapsed:.0f}秒 | 残り約 {rem_min:.1f}分)"
+                            )
+                            last_reported = summary.newly_collected
 
                 if all_candidates_processed:
                     fetched_scc[rel_file] = {
@@ -679,11 +773,18 @@ class PaifuCollector:
         except CircuitBreakerError as exc:
             summary.stopped_due_to_errors = True
             summary.stop_reason = str(exc)
+        except KeyboardInterrupt:
+            if not catch_interrupt:
+                raise
+            summary.stopped_by_user = True
+            summary.stop_reason = "KeyboardInterrupt"
         finally:
-            if self._staged_records:
+            if self._staged_blobs:
                 created = self.flush_archive()
                 if created:
                     summary.archives_created.append(created)
+                    if progress_fn is not None:
+                        progress_fn(f"[アーカイブ保存] {created}")
             else:
                 self._persist()
 
@@ -707,7 +808,7 @@ class PaifuCollector:
                 self._stage_valid_game(log_id, match_time, raw_bytes, summary)
                 known.add(log_id)
         finally:
-            if self._staged_records:
+            if self._staged_blobs:
                 created = self.flush_archive()
                 if created:
                     summary.archives_created.append(created)

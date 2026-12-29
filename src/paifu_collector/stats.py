@@ -551,10 +551,16 @@ def build_validity_report(
     split_counts = dict(sorted(Counter(str(r.get("split", "")) for r in manifest_rows).items()))
     style_counts = dict(sorted(Counter(r.style for r in style_rows).items()))
 
+    report_attempted = attempted_parses
+    report_valid = valid_parses
+    if report_attempted == 0 and total_collected > 0:
+        report_valid = total_collected
+        report_attempted = total_collected + sum(int(v) for v in rejected_counts.values())
+
     return {
-        "attempted_parses": attempted_parses,
-        "valid_parses": valid_parses,
-        "parse_success_rate": (valid_parses / attempted_parses) if attempted_parses > 0 else 0.0,
+        "attempted_parses": report_attempted,
+        "valid_parses": report_valid,
+        "parse_success_rate": (report_valid / report_attempted) if report_attempted > 0 else 0.0,
         "rejected_counts": dict(sorted(rejected_counts.items())),
         "total_collected": total_collected,
         "newly_collected": newly_collected,

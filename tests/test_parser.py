@@ -201,18 +201,36 @@ def test_corrupt_and_truncated_games_rejected() -> None:
 
 
 def test_disconnect_filtering_rejects_extreme_but_allows_brief_reconnect() -> None:
-    # Brief BYE + UN reconnect within the same round -> accepted
-    brief_rounds = [
-        make_round_xml(0, events_xml='<BYE who="1"/><UN n1="Bob"/>'),
-        make_round_xml(1),
-        make_round_xml(2),
+    # 6 brief mobile BYE + discard + UN reconnect blips across a game -> accepted under default settings
+    mobile_blips = [
+        make_round_xml(0, events_xml='<BYE who="0"/><D10/><UN n0="Alice"/><BYE who="0"/><D11/><UN n0="Alice"/>'),
+        make_round_xml(1, events_xml='<BYE who="0"/><D12/><UN n0="Alice"/><BYE who="0"/><D13/><UN n0="Alice"/>'),
+        make_round_xml(2, events_xml='<BYE who="0"/><D14/><UN n0="Alice"/><BYE who="0"/><D15/><UN n0="Alice"/>'),
         make_round_xml(3),
     ]
-    g_ok = parse_mjlog(make_mjlog_xml(rounds_xml=brief_rounds))
-    assert g_ok.bye_count == 1
+    g_ok = parse_mjlog(make_mjlog_xml(rounds_xml=mobile_blips))
+    assert g_ok.bye_count == 6
     assert g_ok.unrecovered_seats == 0
 
-    # Unrecovered disconnect lasting 3 rounds -> rejected
+    # Explicit stricter max_bye_count still rejects
+    with pytest.raises(MjlogRejectError) as exc_strict_bye:
+        parse_mjlog(make_mjlog_xml(rounds_xml=mobile_blips), max_bye_count=3)
+    assert exc_strict_bye.value.reason == "excessive_disconnect"
+
+    # Default max_bye_count=20 rejects 21 BYE/UN cycles
+    spam_events = "".join('<BYE who="0"/><UN n0="Alice"/>' for _ in range(21))
+    with pytest.raises(MjlogRejectError) as exc_spam:
+        parse_mjlog(make_mjlog_xml(rounds_xml=[make_round_xml(0, events_xml=spam_events)]))
+    assert exc_spam.value.reason == "excessive_disconnect"
+
+    # 18+ auto-discards while offline -> rejected even within 1 round
+    auto_discards = "".join(f"<D{i}/>" for i in range(18))
+    one_round_afk = [make_round_xml(0, events_xml=f'<BYE who="0"/>{auto_discards}<UN n0="Alice"/>')]
+    with pytest.raises(MjlogRejectError) as exc_afk:
+        parse_mjlog(make_mjlog_xml(rounds_xml=one_round_afk))
+    assert exc_afk.value.reason == "excessive_disconnect"
+
+    # Unrecovered disconnect lasting 3 full rounds -> rejected
     long_disc = [
         make_round_xml(0, events_xml='<BYE who="2"/>'),
         make_round_xml(1),
@@ -222,16 +240,6 @@ def test_disconnect_filtering_rejects_extreme_but_allows_brief_reconnect() -> No
     with pytest.raises(MjlogRejectError) as exc_long:
         parse_mjlog(make_mjlog_xml(rounds_xml=long_disc))
     assert exc_long.value.reason == "excessive_disconnect"
-
-    # Many repeated BYEs (>3) -> rejected
-    spam_disc = [
-        make_round_xml(0, events_xml='<BYE who="0"/><UN n0="Alice"/><BYE who="0"/><UN n0="Alice"/>'),
-        make_round_xml(1, events_xml='<BYE who="0"/><UN n0="Alice"/><BYE who="0"/><UN n0="Alice"/>'),
-        make_round_xml(2),
-    ]
-    with pytest.raises(MjlogRejectError) as exc_spam:
-        parse_mjlog(make_mjlog_xml(rounds_xml=spam_disc))
-    assert exc_spam.value.reason == "excessive_disconnect"
 
     # Two unrecovered seats at game end -> rejected
     two_unrec = [

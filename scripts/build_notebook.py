@@ -83,19 +83,24 @@ INCLUDE_OLD_INDEX = True
 
 if MODE == "smoke":
     TARGET_NEW_GAMES = 100
+    EFFECTIVE_MAX_TOTAL = 100
     ARCHIVE_CHUNK_SIZE = 100
     MIN_GAMES_FOR_STYLE = 2
+    PROGRESS_EVERY = 10
 elif MODE == "batch":
     TARGET_NEW_GAMES = 5000
+    EFFECTIVE_MAX_TOTAL = TARGET_TOTAL_GAMES
     ARCHIVE_CHUNK_SIZE = 1000
     MIN_GAMES_FOR_STYLE = 30
+    PROGRESS_EVERY = 100
 else:
     raise ValueError(f"Unknown MODE: {MODE!r}. Use 'smoke' or 'batch'.")
 
 os.makedirs(SAVE_DIR, exist_ok=True)
 print(
     f"MODE={MODE} | TARGET_NEW_GAMES={TARGET_NEW_GAMES} | "
-    f"ARCHIVE_CHUNK_SIZE={ARCHIVE_CHUNK_SIZE} | MIN_GAMES_FOR_STYLE={MIN_GAMES_FOR_STYLE} | "
+    f"MAX_TOTAL={EFFECTIVE_MAX_TOTAL} | ARCHIVE_CHUNK_SIZE={ARCHIVE_CHUNK_SIZE} | "
+    f"MIN_GAMES_FOR_STYLE={MIN_GAMES_FOR_STYLE} | PROGRESS_EVERY={PROGRESS_EVERY} | "
     f"SAVE_DIR={SAVE_DIR}"
 )
 '''
@@ -119,14 +124,19 @@ collector = PaifuCollector(
 
 summary = collector.collect(
     target_new_games=TARGET_NEW_GAMES,
-    max_total_games=TARGET_TOTAL_GAMES,
+    max_total_games=EFFECTIVE_MAX_TOTAL,
     include_old_index=INCLUDE_OLD_INDEX,
+    progress_every=PROGRESS_EVERY,
+    progress_fn=lambda msg: print(msg, flush=True),
+    catch_interrupt=True,
 )
 
+if summary.stopped_by_user:
+    print("[中断保存] 手動停止を検知しました。ここまでの取得分を保存し、集計レポートを表示します。", flush=True)
 if summary.stopped_due_to_errors:
-    print(f"[警告] 連続エラーのため安全停止しました: {summary.stop_reason}")
+    print(f"[警告] 連続エラーのため安全停止しました: {summary.stop_reason}", flush=True)
 if summary.used_cached_index:
-    print("[情報] FileIndex取得から20分以内のためキャッシュを使用しました。")
+    print("[情報] FileIndex取得から20分以内のためキャッシュを使用しました。", flush=True)
 
 stats_rows = aggregate_from_save_dir(SAVE_DIR, allow_tokujou=ALLOW_TOKUJOU)
 style_rows = classify_player_styles(
@@ -140,10 +150,15 @@ styles_csv_path = Path(SAVE_DIR) / "player_styles.csv"
 write_player_stats_csv(stats_rows, stats_csv_path)
 write_player_styles_csv(style_rows, styles_csv_path)
 
+report_rejected_counts = (
+    summary.rejected_counts
+    if summary.attempted_parses > 0
+    else dict(collector.state.get("rejected_counts", {}))
+)
 report = build_validity_report(
     attempted_parses=summary.attempted_parses,
     valid_parses=summary.valid_parses,
-    rejected_counts=summary.rejected_counts,
+    rejected_counts=report_rejected_counts,
     stats_rows=stats_rows,
     style_rows=style_rows,
     manifest_rows=collector.manifest_rows,
@@ -154,22 +169,24 @@ report = build_validity_report(
     min_interval_sec=MIN_INTERVAL_SEC,
 )
 
-print(format_validity_report(report))
-print(f"保存先: manifest={collector.manifest_path}, stats={stats_csv_path}, styles={styles_csv_path}")
+print(format_validity_report(report), flush=True)
+print(f"保存先: manifest={collector.manifest_path}, stats={stats_csv_path}, styles={styles_csv_path}", flush=True)
 if summary.archives_created:
-    print(f"作成アーカイブ: {summary.archives_created}")
+    print(f"作成アーカイブ: {summary.archives_created}", flush=True)
 '''
 
 CELL_4_DISCONNECT = '''# === 完了後のランタイム自動切断 ===
-if AUTO_DISCONNECT:
+if AUTO_DISCONNECT and not getattr(summary, "stopped_by_user", False):
     try:
         from google.colab import runtime as _colab_runtime  # type: ignore
-        print("処理完了: Colabランタイムを自動切断します。")
+        print("処理完了: Colabランタイムを自動切断します。", flush=True)
         _colab_runtime.unassign()
     except ImportError:
-        print("AUTO_DISCONNECT=True（Colab外環境のため切断をスキップ）")
+        print("AUTO_DISCONNECT=True（Colab外環境のため切断をスキップ）", flush=True)
+elif getattr(summary, "stopped_by_user", False):
+    print("手動停止されたため、ランタイム接続を維持します。", flush=True)
 else:
-    print("AUTO_DISCONNECT=False のためランタイム接続を維持します。")
+    print("AUTO_DISCONNECT=False のためランタイム接続を維持します。", flush=True)
 '''
 
 

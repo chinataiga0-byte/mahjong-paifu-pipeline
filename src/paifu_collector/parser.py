@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import math
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
@@ -19,6 +20,7 @@ TEYAKU_YAKU_IDS: frozenset[int] = frozenset(
 )
 
 _GZIP_MAGIC = b"\x1f\x8b"
+_DISCARD_TAG_RE = re.compile(r"^([DEFG])\d+$")
 
 
 class MjlogRejectError(ValueError):
@@ -289,8 +291,9 @@ def parse_mjlog(
     log_id: str = "",
     match_time: str = "",
     allow_tokujou: bool = False,
-    max_bye_count: int = 3,
+    max_bye_count: int = 20,
     max_disconnected_rounds: int = 3,
+    max_disconnected_discards: int = 18,
 ) -> ParsedGame:
     """Parse and validate a Tenhou .mjlog (gzip or plain XML)."""
     xml_bytes, inferred_id = _decode_xml_bytes(source)
@@ -317,7 +320,9 @@ def parse_mjlog(
     last_terminal_attrib: dict[str, str] | None = None
 
     disconnected_seats: set[int] = set()
+    seats_offline_throughout_round: set[int] = set()
     disconnected_rounds_per_seat = [0, 0, 0, 0]
+    disconnected_discards_per_seat = [0, 0, 0, 0]
     bye_count = 0
 
     for elem in root:
@@ -369,6 +374,7 @@ def parse_mjlog(
                 for seat in range(4):
                     if f"n{seat}" in attrib:
                         disconnected_seats.discard(seat)
+                        seats_offline_throughout_round.discard(seat)
 
         elif tag == "BYE":
             who = _parse_int_attr(attrib, "who", "BYE")
@@ -377,13 +383,15 @@ def parse_mjlog(
                 bye_count += 1
 
         elif tag == "INIT":
-            if current_round is not None and not current_round_has_end:
-                raise MjlogRejectError(
-                    "truncated_game",
-                    f"round {current_round.round_index} missing AGARI/RYUUKYOKU before next INIT",
-                )
-            for seat in disconnected_seats:
-                disconnected_rounds_per_seat[seat] += 1
+            if current_round is not None:
+                if not current_round_has_end:
+                    raise MjlogRejectError(
+                        "truncated_game",
+                        f"round {current_round.round_index} missing AGARI/RYUUKYOKU before next INIT",
+                    )
+                for seat in seats_offline_throughout_round:
+                    disconnected_rounds_per_seat[seat] += 1
+            seats_offline_throughout_round = set(disconnected_seats)
             current_round = RoundRecord(round_index=len(rounds))
             rounds.append(current_round)
             current_round_has_end = False
@@ -414,6 +422,13 @@ def parse_mjlog(
             current_round_has_end = True
             last_terminal_attrib = attrib
 
+        elif current_round is not None:
+            dm = _DISCARD_TAG_RE.match(tag)
+            if dm:
+                seat = "DEFG".index(dm.group(1))
+                if seat in disconnected_seats:
+                    disconnected_discards_per_seat[seat] += 1
+
     if rule is None:
         raise MjlogRejectError("missing_header", "missing GO tag")
     if players is None:
@@ -422,6 +437,9 @@ def parse_mjlog(
         raise MjlogRejectError("truncated_game", "no INIT rounds found")
     if not current_round_has_end:
         raise MjlogRejectError("truncated_game", "final round missing AGARI/RYUUKYOKU")
+
+    for seat in seats_offline_throughout_round:
+        disconnected_rounds_per_seat[seat] += 1
 
     owari_scores = _parse_owari(last_terminal_attrib)
 
@@ -432,15 +450,20 @@ def parse_mjlog(
         if total_rounds >= max_disconnected_rounds
         else max(1, math.ceil(total_rounds * 0.5))
     )
-    max_seat_disc = max(disconnected_rounds_per_seat)
+    max_seat_disc_rounds = max(disconnected_rounds_per_seat)
+    max_seat_disc_discards = max(disconnected_discards_per_seat)
     if (
         bye_count > max_bye_count
         or unrecovered_seats >= 2
-        or (max_seat_disc > 0 and max_seat_disc >= round_disconnect_limit)
+        or (max_seat_disc_rounds > 0 and max_seat_disc_rounds >= round_disconnect_limit)
+        or max_seat_disc_discards >= max_disconnected_discards
     ):
         raise MjlogRejectError(
             "excessive_disconnect",
-            f"bye_count={bye_count}, unrecovered={unrecovered_seats}, max_seat_rounds={max_seat_disc}",
+            (
+                f"bye_count={bye_count}, unrecovered={unrecovered_seats}, "
+                f"max_seat_rounds={max_seat_disc_rounds}, max_seat_discards={max_seat_disc_discards}"
+            ),
         )
 
     return ParsedGame(
@@ -467,8 +490,9 @@ def try_parse_mjlog(
     log_id: str = "",
     match_time: str = "",
     allow_tokujou: bool = False,
-    max_bye_count: int = 3,
+    max_bye_count: int = 20,
     max_disconnected_rounds: int = 3,
+    max_disconnected_discards: int = 18,
 ) -> tuple[ParsedGame | None, str | None]:
     """Non-raising wrapper around parse_mjlog returning (game, reject_reason)."""
     try:
@@ -479,6 +503,7 @@ def try_parse_mjlog(
             allow_tokujou=allow_tokujou,
             max_bye_count=max_bye_count,
             max_disconnected_rounds=max_disconnected_rounds,
+            max_disconnected_discards=max_disconnected_discards,
         )
         return game, None
     except MjlogRejectError as exc:
