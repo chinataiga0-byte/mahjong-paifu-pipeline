@@ -104,6 +104,7 @@ def test_notebook_executes_standalone_all_4_cells(
     drive_mod = types.ModuleType("google.colab.drive")
     runtime_mod = types.ModuleType("google.colab.runtime")
     drive_mod.mount = lambda path: events.append(f"mount:{path}")  # type: ignore[attr-defined]
+    drive_mod.flush_and_unmount = lambda: events.append("flush_and_unmount")  # type: ignore[attr-defined]
     runtime_mod.unassign = lambda: events.append("unassign")  # type: ignore[attr-defined]
     colab_pkg.drive = drive_mod  # type: ignore[attr-defined]
     colab_pkg.runtime = runtime_mod  # type: ignore[attr-defined]
@@ -132,7 +133,7 @@ def test_notebook_executes_standalone_all_4_cells(
     assert "平均放銃率:" in stdout
     assert "平均副露率(暗槓除外):" in stdout
     assert "推定所要時間:" in stdout
-    assert events == ["mount:/content/drive", "unassign"]
+    assert events == ["mount:/content/drive", "flush_and_unmount", "unassign"]
 
     # Verify outputs written to SAVE_DIR
     with (tmp_path / "manifest.csv").open("r", encoding="utf-8") as fh:
@@ -155,3 +156,41 @@ def test_notebook_executes_standalone_all_4_cells(
     for raw_name in pool:
         assert raw_name not in (tmp_path / "player_stats.csv").read_text(encoding="utf-8")
         assert raw_name not in (tmp_path / "player_styles.csv").read_text(encoding="utf-8")
+
+
+def test_notebook_cell1_retries_drive_mount_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    cell_1_src = "".join(nb["cells"][0]["source"])
+
+    class _FakeMessageError(RuntimeError):
+        pass
+
+    attempts = {"count": 0}
+
+    def flaky_mount(path: str) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise _FakeMessageError("credential propagation was unsuccessful")
+
+    google_pkg = types.ModuleType("google")
+    colab_pkg = types.ModuleType("google.colab")
+    drive_mod = types.ModuleType("google.colab.drive")
+    drive_mod.mount = flaky_mount  # type: ignore[attr-defined]
+    colab_pkg.drive = drive_mod  # type: ignore[attr-defined]
+    google_pkg.colab = colab_pkg  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", google_pkg)
+    monkeypatch.setitem(sys.modules, "google.colab", colab_pkg)
+    monkeypatch.setitem(sys.modules, "google.colab.drive", drive_mod)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("os.path.isdir", lambda path: False if path == "/content/drive/MyDrive" else True)
+
+    ns: dict[str, object] = {}
+    exec(compile(cell_1_src, "cell_1.py", "exec"), ns)
+
+    assert attempts["count"] == 2
+    assert "リトライ 1/1" in capsys.readouterr().out
+

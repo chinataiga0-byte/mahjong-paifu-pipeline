@@ -46,19 +46,44 @@ def build_bundle_code() -> str:
         "from __future__ import annotations",
         "",
         "import os",
+        "import time as _time",
         "from pathlib import Path",
         "",
-        "# 1. Google Drive マウント（Colab実行時のみ）",
+        "# 1. Google Drive マウント（Colab実行時のみ・マウント済みならスキップ＋自動リトライ1回）",
         "IN_COLAB = False",
         "try:",
         "    from google.colab import drive as _colab_drive  # type: ignore",
-        "    _colab_drive.mount('/content/drive')",
         "    IN_COLAB = True",
         "except ImportError:",
-        "    print('ローカル環境のため Google Drive マウントをスキップしました。')",
+        "    _colab_drive = None",
+        "    print('ローカル環境のため Google Drive マウントをスキップしました。', flush=True)",
+        "",
+        "if _colab_drive is not None:",
+        "    if os.path.isdir('/content/drive/MyDrive'):",
+        "        print('Google Drive は既にマウント済みです。', flush=True)",
+        "    else:",
+        "        _last_mount_err = None",
+        "        for _attempt in range(1, 3):",
+        "            try:",
+        "                _colab_drive.mount('/content/drive')",
+        "                _last_mount_err = None",
+        "                break",
+        "            except Exception as _exc:",
+        "                _last_mount_err = _exc",
+        "                if _attempt < 2:",
+        "                    print(f'[リトライ {_attempt}/1] Google Drive マウントに失敗 ({type(_exc).__name__})。3秒後に再試行します...', flush=True)",
+        "                    _time.sleep(3)",
+        "        if _last_mount_err is not None:",
+        "            raise RuntimeError(",
+        "                'Google Drive のマウントに失敗しました。iPhone の Brave では以下の3点を確認してください:\\n'",
+        "                '1. 画面右下のライオンアイコンから colab.research.google.com の Shields を OFF にする（または Safari / Chrome で開く）\\n'",
+        "                '2. 右上が Reconnect 表示ならタップして再接続してから「すべて実行」を押す\\n'",
+        "                '3. Google Drive の許可ポップアップが出るまで別アプリへ切り替えず、全項目にチェックを入れて許可する\\n'",
+        "                f'元のエラー: {type(_last_mount_err).__name__}: {_last_mount_err}'",
+        "            ) from _last_mount_err",
         "",
         "# 2. 必要ライブラリ確認（本パイプラインはPython標準ライブラリのみで動作）",
-        "print('準備完了: 標準ライブラリのみで自己完結動作します（git clone不要）。')",
+        "print('準備完了: 標準ライブラリのみで自己完結動作します（git clone不要）。', flush=True)",
         "",
     ]
 
@@ -175,8 +200,15 @@ if summary.archives_created:
     print(f"作成アーカイブ: {summary.archives_created}", flush=True)
 '''
 
-CELL_4_DISCONNECT = '''# === 完了後のランタイム自動切断 ===
+CELL_4_DISCONNECT = '''# === 完了後の Drive 同期フラッシュ ＆ ランタイム自動切断 ===
 if AUTO_DISCONNECT and not getattr(summary, "stopped_by_user", False):
+    try:
+        from google.colab import drive as _colab_drive  # type: ignore
+        if hasattr(_colab_drive, "flush_and_unmount"):
+            print("Google Drive への書き込みを同期フラッシュしています...", flush=True)
+            _colab_drive.flush_and_unmount()
+    except Exception as _flush_exc:
+        print(f"[情報] Drive フラッシュ完了/スキップ: {_flush_exc}", flush=True)
     try:
         from google.colab import runtime as _colab_runtime  # type: ignore
         print("処理完了: Colabランタイムを自動切断します。", flush=True)
