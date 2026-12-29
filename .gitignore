@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+
+# Virtual environments
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Collected data & generated artifacts (NEVER commit or redistribute Tenhou logs)
+data/
+staging/
+archives/
+*.mjlog
+*.mjlog.gz
+*.log.gz
+*.tar.gz
+*.zip
+manifest.csv
+state.json
+player_stats.csv
+player_styles.csv
+*.tmp
