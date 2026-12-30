@@ -293,7 +293,7 @@ def parse_mjlog(
     allow_tokujou: bool = False,
     max_bye_count: int = 20,
     max_disconnected_rounds: int = 3,
-    max_disconnected_discards: int = 18,
+    max_disconnected_discards: int = 36,
 ) -> ParsedGame:
     """Parse and validate a Tenhou .mjlog (gzip or plain XML)."""
     xml_bytes, inferred_id = _decode_xml_bytes(source)
@@ -492,7 +492,7 @@ def try_parse_mjlog(
     allow_tokujou: bool = False,
     max_bye_count: int = 20,
     max_disconnected_rounds: int = 3,
-    max_disconnected_discards: int = 18,
+    max_disconnected_discards: int = 36,
 ) -> tuple[ParsedGame | None, str | None]:
     """Non-raising wrapper around parse_mjlog returning (game, reject_reason)."""
     try:

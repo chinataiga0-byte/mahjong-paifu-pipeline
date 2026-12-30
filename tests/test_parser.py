@@ -223,8 +223,24 @@ def test_disconnect_filtering_rejects_extreme_but_allows_brief_reconnect() -> No
         parse_mjlog(make_mjlog_xml(rounds_xml=[make_round_xml(0, events_xml=spam_events)]))
     assert exc_spam.value.reason == "excessive_disconnect"
 
-    # 18+ auto-discards while offline -> rejected even within 1 round
-    auto_discards = "".join(f"<D{i}/>" for i in range(18))
+    # Real-world brief recovered lag (bye_count=3, unrecovered=0, 19 offline discards across rounds) -> accepted by default
+    lag_19_rounds = [
+        make_round_xml(0, events_xml='<BYE who="0"/>' + "".join(f"<D{i}/>" for i in range(10)) + '<UN n0="Alice"/>'),
+        make_round_xml(1, events_xml='<BYE who="0"/>' + "".join(f"<D{i}/>" for i in range(5)) + '<UN n0="Alice"/>'),
+        make_round_xml(2, events_xml='<BYE who="0"/>' + "".join(f"<D{i}/>" for i in range(4)) + '<UN n0="Alice"/>'),
+        make_round_xml(3),
+    ]
+    g_lag19 = parse_mjlog(make_mjlog_xml(rounds_xml=lag_19_rounds))
+    assert g_lag19.bye_count == 3
+    assert g_lag19.unrecovered_seats == 0
+
+    # Explicit stricter max_disconnected_discards=18 still rejects the 19-discard game
+    with pytest.raises(MjlogRejectError) as exc_strict_disc:
+        parse_mjlog(make_mjlog_xml(rounds_xml=lag_19_rounds), max_disconnected_discards=18)
+    assert exc_strict_disc.value.reason == "excessive_disconnect"
+
+    # 36+ auto-discards while offline -> rejected even within 1 round under default max_disconnected_discards=36
+    auto_discards = "".join(f"<D{i}/>" for i in range(36))
     one_round_afk = [make_round_xml(0, events_xml=f'<BYE who="0"/>{auto_discards}<UN n0="Alice"/>')]
     with pytest.raises(MjlogRejectError) as exc_afk:
         parse_mjlog(make_mjlog_xml(rounds_xml=one_round_afk))

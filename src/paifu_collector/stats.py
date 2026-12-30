@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import csv
 import hashlib
 import json
@@ -10,13 +11,14 @@ import os
 import tarfile
 import urllib.parse
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .parser import TEYAKU_YAKU_IDS, ParsedGame, parse_mjlog
+from .parser import TEYAKU_YAKU_IDS, MjlogRejectError, ParsedGame, parse_mjlog
 
 # Reference statistics from Tenhou Phoenix Room 4p hanchan aka-ari (2023, koba::blog).
 PHOENIX_REFERENCE_STATS: dict[str, float] = {
@@ -270,30 +272,66 @@ def iter_archived_games(save_dir: str | Path, *, allow_tokujou: bool = False) ->
             continue
         wanted = {member_name: (log_id, match_time) for member_name, log_id, match_time in items}
         if archive_rel.endswith(".tar.gz") or archive_rel.endswith(".tgz"):
-            with tarfile.open(archive_path, mode="r:gz") as tf:
-                for member in tf.getmembers():
+            try:
+                tf_ctx = tarfile.open(archive_path, mode="r:gz")
+            except (tarfile.TarError, EOFError, OSError):
+                continue
+            with tf_ctx as tf:
+                try:
+                    members = tf.getmembers()
+                except (tarfile.TarError, EOFError, OSError):
+                    continue
+                for member in members:
                     if not member.isfile() or member.name not in wanted:
                         continue
                     log_id, match_time = wanted[member.name]
                     if log_id in seen_ids:
                         continue
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
+                    try:
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            continue
+                        raw = extracted.read()
+                    except (tarfile.TarError, EOFError, OSError):
                         continue
-                    raw = extracted.read()
                     seen_ids.add(log_id)
-                    yield parse_mjlog(raw, log_id=log_id, match_time=match_time, allow_tokujou=allow_tokujou)
+                    try:
+                        game = parse_mjlog(
+                            raw,
+                            log_id=log_id,
+                            match_time=match_time,
+                            allow_tokujou=allow_tokujou,
+                        )
+                    except MjlogRejectError:
+                        continue
+                    yield game
         elif archive_rel.endswith(".zip"):
-            with zipfile.ZipFile(archive_path, mode="r") as zf:
+            try:
+                zf_ctx = zipfile.ZipFile(archive_path, mode="r")
+            except (zipfile.BadZipFile, EOFError, OSError):
+                continue
+            with zf_ctx as zf:
                 for info in zf.infolist():
                     if info.is_dir() or info.filename not in wanted:
                         continue
                     log_id, match_time = wanted[info.filename]
                     if log_id in seen_ids:
                         continue
-                    raw = zf.read(info)
+                    try:
+                        raw = zf.read(info)
+                    except (zipfile.BadZipFile, EOFError, OSError, zlib.error):
+                        continue
                     seen_ids.add(log_id)
-                    yield parse_mjlog(raw, log_id=log_id, match_time=match_time, allow_tokujou=allow_tokujou)
+                    try:
+                        game = parse_mjlog(
+                            raw,
+                            log_id=log_id,
+                            match_time=match_time,
+                            allow_tokujou=allow_tokujou,
+                        )
+                    except MjlogRejectError:
+                        continue
+                    yield game
 
 
 def aggregate_from_save_dir(save_dir: str | Path, *, allow_tokujou: bool = False) -> list[PlayerStatsRow]:
@@ -305,11 +343,12 @@ def _empirical_percentiles(values: list[float]) -> list[float]:
     n = len(values)
     if n == 0:
         return []
+    sorted_vals = sorted(values)
     result: list[float] = []
     for v in values:
-        less = sum(1 for x in values if x < v)
-        equal = sum(1 for x in values if x == v)
-        result.append((less + 0.5 * equal) / n)
+        left = bisect.bisect_left(sorted_vals, v)
+        right = bisect.bisect_right(sorted_vals, v)
+        result.append((left + 0.5 * (right - left)) / n)
     return result
 
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import math
+import tarfile
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 from paifu_collector.collector import PaifuCollector
@@ -175,3 +178,82 @@ def test_classify_player_styles_all_six_types_min_games_and_z_vectors(tmp_path: 
     assert len(csv_rows) == len(styled_prod)
     parsed_vec = json.loads(csv_rows[0]["style_vector"])
     assert isinstance(parsed_vec, list) and len(parsed_vec) == 5
+
+
+def test_iter_archived_games_skips_rejected_legacy_archive_entries(tmp_path: Path) -> None:
+    valid_tar_xml = make_mjlog_xml(names=("TarA", "TarB", "TarC", "TarD"))
+    valid_zip_xml = make_mjlog_xml(names=("ZipA", "ZipB", "ZipC", "ZipD"))
+    rejected_afk_xml = make_mjlog_xml(
+        names=("BadA", "BadB", "BadC", "BadD"),
+        rounds_xml=[
+            make_round_xml(
+                0,
+                events_xml='<BYE who="0"/>' + "".join(f"<D{i}/>" for i in range(40)) + '<UN n0="BadA"/>',
+            )
+        ],
+    )
+    corrupt_bytes = b"<mjloggm><BROKEN"
+
+    archives_dir = tmp_path / "archives"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+
+    tar_path = archives_dir / "batch_0001.tar.gz"
+    with tarfile.open(tar_path, mode="w:gz") as tf:
+        for name, data in (
+            ("valid_tar.mjlog", gzip_bytes(valid_tar_xml)),
+            ("legacy_afk.mjlog", gzip_bytes(rejected_afk_xml)),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+    zip_path = archives_dir / "batch_0002.zip"
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("valid_zip.mjlog", gzip_bytes(valid_zip_xml))
+        zf.writestr("corrupt_zip.mjlog", corrupt_bytes)
+
+    manifest_path = tmp_path / "manifest.csv"
+    with manifest_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=["log_id", "match_time", "archive_file", "member_name"],
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "log_id": "2026122900gm-00a9-0000-00000001",
+                "match_time": "2026-12-29T00:00:00",
+                "archive_file": "archives/batch_0001.tar.gz",
+                "member_name": "valid_tar.mjlog",
+            }
+        )
+        writer.writerow(
+            {
+                "log_id": "2026122900gm-00a9-0000-00000002",
+                "match_time": "2026-12-29T00:01:00",
+                "archive_file": "archives/batch_0001.tar.gz",
+                "member_name": "legacy_afk.mjlog",
+            }
+        )
+        writer.writerow(
+            {
+                "log_id": "2026122900gm-00a9-0000-00000003",
+                "match_time": "2026-12-29T00:02:00",
+                "archive_file": "archives/batch_0002.zip",
+                "member_name": "valid_zip.mjlog",
+            }
+        )
+        writer.writerow(
+            {
+                "log_id": "2026122900gm-00a9-0000-00000004",
+                "match_time": "2026-12-29T00:03:00",
+                "archive_file": "archives/batch_0002.zip",
+                "member_name": "corrupt_zip.mjlog",
+            }
+        )
+
+    rows = aggregate_from_save_dir(tmp_path)
+    by_pid = {r.player_id: r for r in rows}
+    expected_names = ("TarA", "TarB", "TarC", "TarD", "ZipA", "ZipB", "ZipC", "ZipD")
+    assert set(by_pid.keys()) == {anonymize_player_name(name) for name in expected_names}
+    assert all(r.games == 1 for r in rows)
