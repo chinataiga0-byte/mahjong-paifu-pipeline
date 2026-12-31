@@ -97,8 +97,9 @@ def build_bundle_code() -> str:
     return "\n".join(parts)
 
 
-CELL_2_CONFIG = '''# === 設定セル（初回は編集なしで「すべて実行」するだけで100半荘テストが走ります） ===
-MODE = "smoke"  # 本番5,000半荘バッチ実行時は MODE = "batch" に書き換え
+CELL_2_CONFIG = '''# === 設定セル（編集なしで「すべて実行」するだけで本番8時間収集が走ります） ===
+RUN_HOURS = 8.0  # ★ 1回の稼働時間（時間単位。例: 1.0 / 2.5 / 5.0 / 8.0。None なら5,000半荘単位）
+MODE = "batch"   # 本番収集: "batch" / 100半荘動作テスト: "smoke"
 AUTO_DISCONNECT = True
 SAVE_DIR = os.environ.get("PAIFU_SAVE_DIR", "/content/drive/MyDrive/mahjong_ai/paifu/")
 ALLOW_TOKUJOU = False  # ローカル保有の特上卓牌譜を含める場合のみ True
@@ -109,11 +110,15 @@ INCLUDE_OLD_INDEX = True
 if MODE == "smoke":
     TARGET_NEW_GAMES = 100
     EFFECTIVE_MAX_TOTAL = 100
+    MAX_RUNTIME_SEC = None
     ARCHIVE_CHUNK_SIZE = 100
     MIN_GAMES_FOR_STYLE = 2
     PROGRESS_EVERY = 10
 elif MODE == "batch":
-    TARGET_NEW_GAMES = 5000
+    if RUN_HOURS is not None and RUN_HOURS <= 0:
+        raise ValueError(f"RUN_HOURS must be > 0 or None, got {RUN_HOURS!r}")
+    MAX_RUNTIME_SEC = float(RUN_HOURS) * 3600.0 if RUN_HOURS is not None else None
+    TARGET_NEW_GAMES = TARGET_TOTAL_GAMES if MAX_RUNTIME_SEC is not None else 5000
     EFFECTIVE_MAX_TOTAL = TARGET_TOTAL_GAMES
     ARCHIVE_CHUNK_SIZE = 1000
     MIN_GAMES_FOR_STYLE = 30
@@ -123,7 +128,7 @@ else:
 
 os.makedirs(SAVE_DIR, exist_ok=True)
 print(
-    f"MODE={MODE} | TARGET_NEW_GAMES={TARGET_NEW_GAMES} | "
+    f"MODE={MODE} | RUN_HOURS={RUN_HOURS} | TARGET_NEW_GAMES={TARGET_NEW_GAMES} | "
     f"MAX_TOTAL={EFFECTIVE_MAX_TOTAL} | ARCHIVE_CHUNK_SIZE={ARCHIVE_CHUNK_SIZE} | "
     f"MIN_GAMES_FOR_STYLE={MIN_GAMES_FOR_STYLE} | PROGRESS_EVERY={PROGRESS_EVERY} | "
     f"SAVE_DIR={SAVE_DIR}"
@@ -154,8 +159,11 @@ summary = collector.collect(
     progress_every=PROGRESS_EVERY,
     progress_fn=lambda msg: print(msg, flush=True),
     catch_interrupt=True,
+    max_runtime_sec=MAX_RUNTIME_SEC,
 )
 
+if summary.stopped_by_time_limit:
+    print(f"[時間到達] 設定した稼働時間 ({RUN_HOURS:g}時間) に到達したため、ここまでの取得分を保存し集計レポートを表示します。", flush=True)
 if summary.stopped_by_user:
     print("[中断保存] 手動停止を検知しました。ここまでの取得分を保存し、集計レポートを表示します。", flush=True)
 if summary.stopped_due_to_errors:
@@ -192,6 +200,7 @@ report = build_validity_report(
     total_collected=summary.total_collected,
     target_total_games=TARGET_TOTAL_GAMES,
     min_interval_sec=MIN_INTERVAL_SEC,
+    run_hours=(float(RUN_HOURS) if MODE == "batch" and RUN_HOURS is not None else None),
 )
 
 print(format_validity_report(report), flush=True)

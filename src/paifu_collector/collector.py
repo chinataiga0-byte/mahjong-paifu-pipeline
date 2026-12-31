@@ -111,6 +111,7 @@ class CollectionSummary:
     elapsed_sec: float = 0.0
     stopped_due_to_errors: bool = False
     stopped_by_user: bool = False
+    stopped_by_time_limit: bool = False
     stop_reason: str = ""
     used_cached_index: bool = False
 
@@ -655,15 +656,29 @@ class PaifuCollector:
         progress_every: int = 10,
         progress_fn: Callable[[str], None] | None = None,
         catch_interrupt: bool = False,
+        max_runtime_sec: float | None = None,
     ) -> CollectionSummary:
         """Collect up to target_new_games from Tenhou official scc* archives with resume."""
+        if max_runtime_sec is not None and max_runtime_sec <= 0:
+            raise ValueError("max_runtime_sec must be > 0 or None")
+
         start_mono = self._monotonic()
         summary = CollectionSummary()
+
+        def _time_limit_reached() -> bool:
+            return max_runtime_sec is not None and (self._monotonic() - start_mono) >= max_runtime_sec
 
         already_total = len(self._manifest_by_id) + len(self._staged_blobs)
         remaining_quota = max(0, min(target_new_games, max_total_games - already_total))
         if progress_fn is not None:
-            progress_fn(f"[開始] 既存収集済み: {already_total}半荘 / 今回追加上限: {remaining_quota}半荘")
+            time_note = (
+                f" / 稼働時間上限: {max_runtime_sec / 3600.0:.2f}時間"
+                if max_runtime_sec is not None
+                else ""
+            )
+            progress_fn(
+                f"[開始] 既存収集済み: {already_total}半荘 / 今回追加上限: {remaining_quota}半荘{time_note}"
+            )
 
         if remaining_quota == 0:
             if self._staged_blobs:
@@ -690,6 +705,10 @@ class PaifuCollector:
             ordered_files = sorted(file_index.items(), key=lambda kv: _scc_sort_key(kv[0]), reverse=True)
             for rel_file, remote_size in ordered_files:
                 if summary.newly_collected >= remaining_quota:
+                    break
+                if _time_limit_reached():
+                    summary.stopped_by_time_limit = True
+                    summary.stop_reason = f"max_runtime_sec ({max_runtime_sec:.1f}s) reached"
                     break
 
                 prev_info = fetched_scc.get(rel_file)
@@ -719,6 +738,11 @@ class PaifuCollector:
                 for log_id, match_time in candidates:
                     if summary.newly_collected >= remaining_quota:
                         all_candidates_processed = False
+                        break
+                    if _time_limit_reached():
+                        all_candidates_processed = False
+                        summary.stopped_by_time_limit = True
+                        summary.stop_reason = f"max_runtime_sec ({max_runtime_sec:.1f}s) reached"
                         break
                     if log_id in known:
                         summary.skipped_known += 1
@@ -755,7 +779,12 @@ class PaifuCollector:
                             elapsed = max(0.001, self._monotonic() - start_mono)
                             rate = summary.newly_collected / elapsed
                             rem_games = max(0, remaining_quota - summary.newly_collected)
-                            rem_min = (rem_games / rate) / 60.0 if rate > 0 else 0.0
+                            rem_min_games = (rem_games / rate) / 60.0 if rate > 0 else 0.0
+                            if max_runtime_sec is not None:
+                                rem_min_time = max(0.0, max_runtime_sec - elapsed) / 60.0
+                                rem_min = min(rem_min_games, rem_min_time) if rate > 0 else rem_min_time
+                            else:
+                                rem_min = rem_min_games
                             progress_fn(
                                 f"[進捗] 新規 {summary.newly_collected}/{remaining_quota} 半荘 "
                                 f"(累計 {already_total + summary.newly_collected}半荘 | "
@@ -769,6 +798,8 @@ class PaifuCollector:
                         "size": remote_size,
                         "fetched_at": self._now(),
                     }
+                if summary.stopped_by_time_limit:
+                    break
 
         except CircuitBreakerError as exc:
             summary.stopped_due_to_errors = True

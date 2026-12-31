@@ -570,6 +570,7 @@ def build_validity_report(
     total_collected: int,
     target_total_games: int = 50000,
     min_interval_sec: float = 1.6,
+    run_hours: float | None = None,
 ) -> dict[str, Any]:
     """Compute a structured validity and ETA report for smoke/batch runs."""
     total_rounds = sum(r.total_rounds for r in stats_rows)
@@ -586,6 +587,11 @@ def build_validity_report(
     else:
         sec_per_game = min_interval_sec
     eta_hours = (remaining * sec_per_game) / 3600.0
+    eta_runs = (
+        math.ceil(eta_hours / run_hours)
+        if (run_hours is not None and run_hours > 0 and remaining > 0)
+        else 0
+    )
 
     split_counts = dict(sorted(Counter(str(r.get("split", "")) for r in manifest_rows).items()))
     style_counts = dict(sorted(Counter(r.style for r in style_rows).items()))
@@ -619,12 +625,27 @@ def build_validity_report(
         "sec_per_game_est": sec_per_game,
         "eta_hours_to_target": eta_hours,
         "eta_batches_5000": math.ceil(remaining / 5000) if remaining > 0 else 0,
+        "run_hours": run_hours,
+        "eta_runs": eta_runs,
     }
 
 
 def format_validity_report(report: dict[str, Any]) -> str:
     """Render a compact, mobile-friendly Japanese validity report."""
     ref = PHOENIX_REFERENCE_STATS
+    run_hours = report.get("run_hours")
+    if run_hours is not None and run_hours > 0:
+        eta_line = (
+            f"推定所要時間: 約 {report['eta_hours_to_target']:.1f} 時間 "
+            f"({report['sec_per_game_est']:.2f} 秒/半荘, 残り {report['remaining_games']} 半荘 / "
+            f"{run_hours:g}時間稼働×残り約 {report['eta_runs']} 回)"
+        )
+    else:
+        eta_line = (
+            f"推定所要時間: 約 {report['eta_hours_to_target']:.1f} 時間 "
+            f"({report['sec_per_game_est']:.2f} 秒/半荘, 残り {report['remaining_games']} 半荘 / "
+            f"約 {report['eta_batches_5000']} バッチ)"
+        )
     lines = [
         "=== 収集・集計 妥当性レポート ===",
         f"正常パース率: {report['parse_success_rate'] * 100:.1f}% ({report['valid_parses']}/{report['attempted_parses']})",
@@ -641,6 +662,6 @@ def format_validity_report(report: dict[str, Any]) -> str:
         f"split分布: {report['split_counts'] or 'なし'}",
         f"スタイル分布: {report['style_counts'] or '該当なし'}",
         "--- 50,000半荘までの推定 ---",
-        f"推定所要時間: 約 {report['eta_hours_to_target']:.1f} 時間 ({report['sec_per_game_est']:.2f} 秒/半荘, 残り {report['remaining_games']} 半荘 / 約 {report['eta_batches_5000']} バッチ)",
+        eta_line,
     ]
     return "\n".join(lines)

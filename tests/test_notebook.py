@@ -46,7 +46,8 @@ def test_notebook_structure_defaults_and_syntax() -> None:
     assert "!git" not in joined
     assert "subprocess" not in joined
     assert "os.system" not in joined
-    assert 'MODE = "smoke"' in sources[1]
+    assert 'RUN_HOURS = 8.0' in sources[1]
+    assert 'MODE = "batch"' in sources[1]
     assert "AUTO_DISCONNECT = True" in sources[1]
     assert "runtime.unassign" in sources[3]
 
@@ -133,6 +134,7 @@ def test_notebook_executes_standalone_all_4_cells(
     assert "平均放銃率:" in stdout
     assert "平均副露率(暗槓除外):" in stdout
     assert "推定所要時間:" in stdout
+    assert "8時間稼働×残り約" in stdout
     assert events == ["mount:/content/drive", "flush_and_unmount", "unassign"]
 
     # Verify outputs written to SAVE_DIR

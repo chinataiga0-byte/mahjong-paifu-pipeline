@@ -366,3 +366,101 @@ def test_collector_prioritizes_daily_scc_progress_and_interrupt_flush(tmp_path: 
     assert any("[進捗] 新規 1/10" in m for m in logs)
     assert any("[アーカイブ保存]" in m for m in logs)
 
+
+def test_collector_stops_cleanly_at_max_runtime_sec_and_resumes(tmp_path: Path) -> None:
+    ids = [f"2026122800gm-00a9-0000-{i:08x}" for i in range(1, 6)]
+    daily_scc = gzip.compress(
+        "\n".join(
+            f'00:0{i} | 20 | 四鳳南喰赤－ | <a href="http://tenhou.net/0/?log={lid}">牌譜</a>'
+            for i, lid in enumerate(ids, start=1)
+        ).encode("utf-8"),
+        mtime=0,
+    )
+    latest_js = f"list([{{file:'scc20261228.html.gz',size:{len(daily_scc)}}}]);"
+    log_payloads = {
+        lid: gzip_bytes(make_mjlog_xml(names=(f"R{i}A", f"R{i}B", f"R{i}C", f"R{i}D")))
+        for i, lid in enumerate(ids, start=1)
+    }
+
+    clock = [1000.0]
+    requested_logs: list[str] = []
+
+    def transport(url: str, headers: dict[str, str], timeout: float) -> HttpResponse:
+        if url == INDEX_URL_LATEST:
+            return HttpResponse(200, latest_js.encode("utf-8"))
+        if url == INDEX_URL_OLD:
+            return HttpResponse(200, b"list([]);")
+        if url.endswith("scc20261228.html.gz"):
+            return HttpResponse(200, daily_scc)
+        if url.startswith(LOG_BASE_URL):
+            lid = url[len(LOG_BASE_URL):]
+            requested_logs.append(lid)
+            clock[0] += 2.0
+            return HttpResponse(200, log_payloads[lid])
+        return HttpResponse(404, b"not found")
+
+    client1 = PoliteHttpClient(
+        min_interval_sec=1.5,
+        transport_fn=transport,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: clock[0],
+        now_fn=lambda: clock[0],
+    )
+    collector1 = PaifuCollector(
+        tmp_path,
+        http_client=client1,
+        archive_chunk_size=10,
+        archive_format="tar.gz",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: clock[0],
+    )
+    with pytest.raises(ValueError):
+        collector1.collect(max_runtime_sec=0)
+
+    logs: list[str] = []
+    s1 = collector1.collect(
+        target_new_games=10,
+        max_total_games=100,
+        include_old_index=True,
+        progress_every=1,
+        progress_fn=logs.append,
+        max_runtime_sec=4.0,
+    )
+    assert s1.stopped_by_time_limit is True
+    assert s1.stopped_by_user is False
+    assert s1.newly_collected == 2
+    assert s1.total_collected == 2
+    assert len(s1.archives_created) == 1
+    assert "scc20261228.html.gz" not in collector1.state["fetched_scc_files"]
+    assert any("稼働時間上限" in m for m in logs)
+
+    # Resume with generous runtime limit -> skips first 2 IDs, fetches remaining 3, marks scc complete
+    requested_logs.clear()
+    clock[0] += 60.0
+    client2 = PoliteHttpClient(
+        min_interval_sec=1.5,
+        transport_fn=transport,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: clock[0],
+        now_fn=lambda: clock[0],
+    )
+    collector2 = PaifuCollector(
+        tmp_path,
+        http_client=client2,
+        archive_chunk_size=10,
+        archive_format="tar.gz",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: clock[0],
+    )
+    s2 = collector2.collect(
+        target_new_games=10,
+        max_total_games=100,
+        include_old_index=True,
+        max_runtime_sec=100.0,
+    )
+    assert s2.stopped_by_time_limit is False
+    assert s2.newly_collected == 3
+    assert s2.total_collected == 5
+    assert requested_logs == ids[2:]
+    assert "scc20261228.html.gz" in collector2.state["fetched_scc_files"]
+
